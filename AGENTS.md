@@ -3,7 +3,7 @@
 > 모든 AI 코딩 도구가 작업 전에 읽는 지침. 상단 COMMON 블록은 팀 공통(자동 동기화), 하단은 이 레포 전용 규칙.
 > 사람도 읽는다: 신규 팀원 온보딩 시 필독.
 
-<!-- ===================== COMMON RULES START (v1.5.0) =====================
+<!-- ===================== COMMON RULES START (v1.7.0) =====================
   원본: point-infra/team/ai/AGENTS.common.md
   이 블록은 scripts/sync-ai-rules.sh 로 각 레포 AGENTS.md 에 복사된다.
   ⚠️ 각 레포에서 이 블록을 직접 수정하지 말 것. 원본을 PR로 수정 → 동기화.
@@ -18,7 +18,7 @@
 ## 1. 프로젝트 컨텍스트 (요약)
 
 - **서비스:** 금융 포인트 플랫폼 — 마이데이터 자산조회(평시 트래픽) + 출석/퀴즈 포인트 이벤트(주 1~2회 폭주)
-- **구조:** 모듈러 모놀리스(user/asset/point/cs) + 이벤트 전용 MSA(event-service)
+- **구조:** 서비스 4개 — **user-service**(회원·인증·JWT 발급) · **point-command**(포인트 사용·보상 적립, 원장 쓰기) · **point-query**(잔액·내역 조회) · **event-service**(출석·퀴즈) + `db-migration` Job (ADR-0024)
 - **인프라:** AWS Main(EKS, RDS PostgreSQL, ElastiCache) / GCP Pilot Light DR(Cloud SQL 상시 복제, GKE 장애 시 생성)
 - **자동화:** Terraform(인프라) + ArgoCD(배포, GitOps) + GitHub Actions(CI)
 - **목표 수치:** RTO ≤ 30분, RPO ≤ 5초 (near-zero, **"RPO 0"이라고 쓰지 않는다**)
@@ -26,7 +26,7 @@
   | 레포 | 역할 |
   |---|---|
   | `point-infra` | Terraform, K8s 매니페스트, CDC, DR, **설계 문서·ADR의 원본** |
-  | `point-backend` | Spring Boot (core-service, event-service), OpenAPI 명세 |
+  | `point-backend` | Spring Boot (user-service, point-command, point-query, event-service, db-migration, libs/common), OpenAPI 명세 |
   | `point-frontend` | React + TypeScript SPA |
 - **팀원 GitHub 계정:** `msugr`, `ZZGG2`, `didhddl49`, `sia9876`, `bbben2`. assign·멘션에는 이 계정만 쓴다. 사용자가 이름으로 말해서 어느 계정인지 모르면 추측하지 말고 계정을 묻는다.
 
@@ -36,10 +36,10 @@
 
 | 영역 | 확정 사항 | 근거 |
 |---|---|---|
-| 아키텍처 | event 도메인만 MSA, 나머지는 core-service | ADR-0001 |
+| 아키텍처 | user-service · point-command · point-query · event-service. 서비스 경계·DB 권한(서비스별 계정)·경로 기반 라우팅은 ADR-0024 를 따른다. 서비스끼리 코드·동기 호출로 묶지 않는다 | ADR-0024 |
 | 확장 | EKS + Karpenter + KEDA (Lambda, ECS, ASG 도입 금지) | ADR-0002 |
 | 트래픽 진입 | Gateway API (AWS: ALB / GCP: GKE Gateway), 프론트는 web 파드 | ADR-0014, 0015 |
-| DR | GCP Pilot Light, DR 시 core-service만 복구 | ADR-0003, 0004 |
+| DR | GCP Pilot Light, DR 시 user-service · point-command · point-query 만 복구 (event-service 제외) | ADR-0003, 0004, 0024 |
 | 복제 | PostgreSQL 네이티브 논리 복제 (비동기, PUBLICATION → SUBSCRIPTION) | ADR-0020 |
 | DB | PostgreSQL 16 (RDS / Cloud SQL) | ADR-0006, 0013 |
 | 이벤트 판정 | Redis Lua 원자 처리 (DB 락 사용 금지) | ADR-0007 |
@@ -206,24 +206,29 @@ gh api --method POST repos/JWDJM/<레포>/issues/PARENT/sub_issues -F sub_issue_
 - 이슈를 만들기 전에는 반드시 Step 1의 검색을 먼저 한다 (중복 생성 금지).
 - 보드 설정, 라벨 정의, 워크플로 변경은 사람이 한다.
 
-<!-- ====================== COMMON RULES END (v1.5.0) ====================== -->
+<!-- ====================== COMMON RULES END (v1.7.0) ====================== -->
 
 # 레포별 규칙 — point-backend
 
 ## 이 레포의 범위
-Spring Boot 백엔드. `core-service`(user/asset/point/cs, :8080)와 `event-service`(출석·퀴즈·대기열, :8081), API 계약(`api/openapi.yaml`, `api/events/`).
+Spring Boot 백엔드. `user-service`(회원·인증·JWT 발급, :8080), `point-command`(포인트 쓰기, :8082), `point-query`(포인트 조회, :8083)와 `event-service`(출석·퀴즈·대기열, :8081), DB 마이그레이션(`db-migration`), 공통 라이브러리(`libs/common`), API 계약(`api/openapi.yaml`, `api/events/`).
 
 ## API 계약 / 이벤트 스키마
 - `api/openapi.yaml`, `api/events/` 는 **프론트엔드와의 계약**이다. 변경 시 **같은 PR**에서 구현과 계약을 함께 수정하고, 하위 호환이 깨지면 `breaking-change` 라벨 + `point-frontend` 연계 PR을 PR 본문에 적는다.
-- 보상 Stream 항목 스키마(`api/events/`) 변경은 소비자(원장 반영)의 멱등 처리에 영향을 주는지 먼저 확인한다. Stream 키 이름은 event-service `EventKeys` 와 core-service `RewardStreams` 가 같아야 한다.
+- 보상 Stream 항목 스키마(`api/events/`) 변경은 소비자(원장 반영)의 멱등 처리에 영향을 주는지 먼저 확인한다. Stream 키 이름은 event-service `EventKeys` 와 point-command `RewardStreams` 가 같아야 한다.
 
 ## 모듈 경계
-- `event-service` 는 `core-service` 코드를 직접 참조하지 않는다. 인증은 JWT 공개키(`JWT_PUBLIC_KEY` / `JWT_JWK_SET_URI`)로 **자체 검증**한다.
+- 서비스끼리 코드를 직접 참조하지 않는다 (공유는 `libs/common` 만). JWT 는 user-service 만 발급하고, 나머지는 공개키(`JWT_PUBLIC_KEY` / `JWT_JWK_SET_URI`)로 **자체 검증**한다. 발급자 `JWT_ISSUER=point-core` 는 바꾸지 않는다.
+- **원장(`point_ledger`)·지갑에 쓰는 코드는 `point-command` 에만 둔다** (사용·적립, 멱등키·행 잠금·음수 잔액 차단).
+- `point-query` 는 **조회만** 한다 (point_query 계정 SELECT + read-only 커넥션). 포인트 쓰기 코드를 넣지 않는다 — 쓰기는 point-command (ADR-0024).
 - 포인트 원장은 append-only. 보정도 새 행 추가로만 처리한다 (공통 규칙 §4).
+- **DB 마이그레이션 SQL 은 `db-migration/src/main/resources/db/` 에만 둔다.** 서비스 모듈에 Flyway 파일을 만들지 않는다 (서비스는 Flyway 를 실행하지 않음, 테스트는 이 SQL 을 복사해 쓴다). 기존 V 파일은 수정 금지, 새 변경은 새 V 파일 (공통 규칙 §3).
+- **서비스 계정 권한(GRANT)은 `db-migration/.../db/migration/afterMigrate.sql` 에서만 건다.** V 파일에 GRANT 를 쓰지 않는다. `point_ledger` 에 UPDATE·DELETE 권한을 주지 않는다 (append-only 를 DB 권한으로 강제). 계정은 point-infra `scripts/db/app-roles.sql` 이 만든다.
+- `libs/common` 은 서비스 공통 라이브러리다 (point-infra ADR-0024). **도메인 로직·도메인 에러 코드를 넣지 않는다.** 도메인 에러 코드는 각 서비스가 `ErrorCode` 인터페이스를 구현한 enum 으로 갖는다 (예: `PointErrorCode`). 공통 코드(`CommonErrorCode`)를 추가·변경하면 모든 서비스 응답에 영향이 있으므로 단독 PR 로 한다.
 
 ## 설정 / 시크릿
-- JWT 키, 관리자 API 토큰(`app.admin.api-token`, 헤더 `X-Admin-Token`, `/api/admin/**`) 등 시크릿은 환경 변수로만 주입한다. `local` 프로필의 데모 값을 다른 프로필에 복사하지 않는다.
-- 운영·인프라 검증 API(`/api/system/**`, `/api/events/system/**`)는 `OPS_API_ENABLED` 로 끌 수 있어야 한다.
+- JWT 키, 관리자 API 토큰(event-service `app.admin.api-token`, 헤더 `X-Admin-Token`, `/api/events/admin/**`) 등 시크릿은 환경 변수로만 주입한다. `local` 프로필의 데모 값을 다른 프로필에 복사하지 않는다.
+- 운영·인프라 검증 API 는 **`/api/system/{서비스}/**`** 형식으로 만든다 (ADR-0024 — user·point-command·point-query·event). `OPS_API_ENABLED` 로 끌 수 있어야 한다.
 
 ## 배포
 - 이미지 태그 bump 는 CI 가 `point-infra` 에 자동 PR 로 올린다. 사람·AI가 `point-infra` 의 이미지 태그를 직접 수정하지 않는다.
